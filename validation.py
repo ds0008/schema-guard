@@ -2,11 +2,46 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
+from uuid import UUID
 import math
 import re
 from typing import Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+
+_FORMATS = {"email": "email", "date": "date", "datetime": "date-time", "uuid": "uuid"}
+
+
+def _valid_email(value: str) -> bool:
+    local, _, domain = value.partition("@")
+    if len(value) > 254 or len(local) > 64 or "." not in domain:
+        return False
+    if not all(re.fullmatch(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+", part)
+               for part in local.split(".")):
+        return False
+    return all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+               for label in domain.split("."))
+
+
+def _matches_format(value: str, kind: str) -> bool:
+    if kind == "email":
+        return _valid_email(value)
+    try:
+        if kind == "uuid":
+            return len(value) == 36 and str(UUID(value)) == value.lower()
+        if kind == "date":
+            return date.fromisoformat(value).isoformat() == value
+        if not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:[.][0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value
+        ):
+            return False
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -31,8 +66,15 @@ class FieldRule:
 
     deprecated: bool = False
     deprecation_note: str | None = None
+    format: str | None = None
 
     def __post_init__(self):
+        if self.format is not None:
+            if not isinstance(self.format, str) or self.format not in _FORMATS:
+                raise ValueError("Unsupported string format")
+            types = self.expected_type if isinstance(self.expected_type, tuple) else (self.expected_type,)
+            if str not in types:
+                raise ValueError("format requires a string type")
         if self.pattern is not None:
             if not isinstance(self.pattern, str):
                 raise ValueError("pattern must be a string")
@@ -133,6 +175,8 @@ def validate_payload(
                 return fail(f"min_length_{rule.min_length}")
             if rule.max_length is not None and len(value) > rule.max_length:
                 return fail(f"max_length_{rule.max_length}")
+            if rule.format is not None and not _matches_format(value, rule.format):
+                return fail(f"invalid_{rule.format}")
         if type(value) in (int, float):
             if rule.min_value is not None and value < rule.min_value:
                 return fail(f"min_value_{rule.min_value}")
@@ -233,6 +277,8 @@ def to_json_schema(schema: dict[str, FieldRule], *, allow_extra=False):
             node["enum"] = list(rule.choices)
         if rule.pattern is not None:
             node["pattern"] = "^(?:" + rule.pattern + ")$"
+        if rule.format is not None:
+            node["format"] = _FORMATS[rule.format]
         if rule.deprecated:
             node["deprecated"] = True
         return node
